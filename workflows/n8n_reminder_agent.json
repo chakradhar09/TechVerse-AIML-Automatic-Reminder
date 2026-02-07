@@ -1,0 +1,398 @@
+{
+  "name": "Automatic Reminder Agent",
+  "nodes": [
+    {
+      "parameters": {},
+      "name": "Start",
+      "type": "n8n-nodes-base.start",
+      "typeVersion": 1,
+      "position": [250, 300]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 30
+            }
+          ]
+        }
+      },
+      "name": "Cron Trigger - Every 30 mins",
+      "type": "n8n-nodes-base.cron",
+      "typeVersion": 1,
+      "position": [250, 450]
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "calendarId": "primary",
+        "returnAll": false,
+        "limit": 10,
+        "options": {
+          "timeMin": "={{ DateTime.now().toUTC().toISO() }}",
+          "timeMax": "={{ DateTime.now().plus({ hours: 24 }).toUTC().toISO() }}"
+        }
+      },
+      "name": "Google Calendar - Get Upcoming Events",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1,
+      "position": [450, 300],
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "YOUR_GOOGLE_CALENDAR_CREDENTIAL_ID",
+          "name": "Google Calendar Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.summary }}",
+              "operation": "isNotEmpty"
+            }
+          ]
+        }
+      },
+      "name": "Filter - Has Valid Event",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [650, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Calculate time until event\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const eventTime = new Date(item.json.start.dateTime);\n  const now = new Date();\n  const hoursUntil = (eventTime - now) / (1000 * 60 * 60);\n  \n  // Only send reminder if event is within 1-24 hours\n  if (hoursUntil > 1 && hoursUntil < 24) {\n    results.push({\n      json: {\n        taskName: item.json.summary,\n        deadline: item.json.start.dateTime,\n        description: item.json.description || 'No description',\n        hoursUntil: Math.round(hoursUntil),\n        recipientPhone: '+1234567890', // TODO: Get from event or user settings\n        eventId: item.json.id\n      }\n    });\n  }\n}\n\nreturn results;"
+      },
+      "name": "Code - Process Event Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [850, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-exp:generateContent",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpQueryAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "key",
+              "value": "={{ $env.GEMINI_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "contents",
+              "value": "={{ JSON.stringify([{\"parts\": [{\"text\": \"Create a personalized WhatsApp reminder message. Task: \" + $json.taskName + \". Deadline: \" + $json.deadline + \". Hours until: \" + $json.hoursUntil + \". Make it professional yet encouraging. End with 'Good luck!'. Keep it under 150 characters.\"}]}]) }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Gemini AI - Format Message",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [1050, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract AI-generated message from Gemini response\nconst response = $input.first().json;\nconst aiMessage = response.candidates[0].content.parts[0].text;\n\n// Combine with original data\nreturn [{\n  json: {\n    message: aiMessage,\n    recipientPhone: $('Code - Process Event Data').first().json.recipientPhone,\n    taskName: $('Code - Process Event Data').first().json.taskName,\n    deadline: $('Code - Process Event Data').first().json.deadline,\n    eventId: $('Code - Process Event Data').first().json.eventId\n  }\n}];"
+      },
+      "name": "Code - Extract AI Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1250, 300]
+    },
+    {
+      "parameters": {
+        "fromNumber": "={{ $env.TWILIO_WHATSAPP_FROM }}",
+        "toNumber": "={{ $json.recipientPhone }}",
+        "message": "={{ $json.message }}"
+      },
+      "name": "Twilio - Send WhatsApp",
+      "type": "n8n-nodes-base.twilio",
+      "typeVersion": 1,
+      "position": [1450, 300],
+      "credentials": {
+        "twilioApi": {
+          "id": "YOUR_TWILIO_CREDENTIAL_ID",
+          "name": "Twilio Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.FIRESTORE_WEBHOOK_URL }}",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "status",
+              "value": "success"
+            },
+            {
+              "name": "eventId",
+              "value": "={{ $json.eventId }}"
+            },
+            {
+              "name": "recipientPhone",
+              "value": "={{ $json.recipientPhone }}"
+            },
+            {
+              "name": "sentAt",
+              "value": "={{ $now.toISO() }}"
+            },
+            {
+              "name": "message",
+              "value": "={{ $json.message }}"
+            }
+          ]
+        }
+      },
+      "name": "HTTP - Log to Firestore",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [1650, 300]
+    },
+    {
+      "parameters": {},
+      "name": "Error Handler - Catch Failures",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [1050, 500]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log error details\nconst error = $input.first().json;\n\nreturn [{\n  json: {\n    status: 'failed',\n    errorMessage: error.message || 'Unknown error',\n    errorNode: error.node || 'Unknown node',\n    timestamp: new Date().toISOString(),\n    originalData: error.data || {}\n  }\n}];"
+      },
+      "name": "Code - Process Error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1250, 500]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.FIRESTORE_WEBHOOK_URL }}",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "status",
+              "value": "failed"
+            },
+            {
+              "name": "error",
+              "value": "={{ $json.errorMessage }}"
+            },
+            {
+              "name": "node",
+              "value": "={{ $json.errorNode }}"
+            },
+            {
+              "name": "timestamp",
+              "value": "={{ $json.timestamp }}"
+            }
+          ]
+        }
+      },
+      "name": "HTTP - Log Error to Firestore",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [1450, 500]
+    },
+    {
+      "parameters": {
+        "amount": 3,
+        "unit": "minutes"
+      },
+      "name": "Wait 3 Minutes",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1,
+      "position": [1650, 500],
+      "webhookId": "retry-webhook"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json.retryCount || 0 }}",
+              "operation": "smaller",
+              "value2": 3
+            }
+          ]
+        }
+      },
+      "name": "Check Retry Count",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [1850, 500]
+    }
+  ],
+  "connections": {
+    "Start": {
+      "main": [
+        [
+          {
+            "node": "Google Calendar - Get Upcoming Events",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cron Trigger - Every 30 mins": {
+      "main": [
+        [
+          {
+            "node": "Google Calendar - Get Upcoming Events",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Calendar - Get Upcoming Events": {
+      "main": [
+        [
+          {
+            "node": "Filter - Has Valid Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter - Has Valid Event": {
+      "main": [
+        [
+          {
+            "node": "Code - Process Event Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code - Process Event Data": {
+      "main": [
+        [
+          {
+            "node": "Gemini AI - Format Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini AI - Format Message": {
+      "main": [
+        [
+          {
+            "node": "Code - Extract AI Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code - Extract AI Message": {
+      "main": [
+        [
+          {
+            "node": "Twilio - Send WhatsApp",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Twilio - Send WhatsApp": {
+      "main": [
+        [
+          {
+            "node": "HTTP - Log to Firestore",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Error Handler - Catch Failures": {
+      "main": [
+        [
+          {
+            "node": "Code - Process Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code - Process Error": {
+      "main": [
+        [
+          {
+            "node": "HTTP - Log Error to Firestore",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP - Log Error to Firestore": {
+      "main": [
+        [
+          {
+            "node": "Wait 3 Minutes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait 3 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Check Retry Count",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Retry Count": {
+      "main": [
+        [
+          {
+            "node": "Gemini AI - Format Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "Error Handler - Catch Failures"
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 1,
+  "updatedAt": "2026-02-07T00:00:00.000Z",
+  "versionId": "1"
+}
